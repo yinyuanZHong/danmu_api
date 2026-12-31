@@ -757,8 +757,8 @@ function renderValueInput(item) {
         // 布尔开关
         // 对于LIKE_SWITCH变量，默认值设为true（开启状态）
         let checked;
-        if (currentKey === 'LIKE_SWITCH' || currentKey === 'REMEMBER_LAST_SELECT') {
-            // 如果值为空或未定义，LIKE_SWITCH和REMEMBER_LAST_SELECT默认为true（开启）
+        if (['LIKE_SWITCH', 'REMEMBER_LAST_SELECT', 'PREFERENCE_REDIS_FIRST', 'PREFERENCE_CONTEXT_PERSIST'].includes(currentKey)) {
+            // 未显式配置时，与服务端默认开启的选项保持一致。
             checked = value === 'true' || value === true || (value === '' || value === undefined || value === null);
         } else {
             checked = value === 'true' || value === true;

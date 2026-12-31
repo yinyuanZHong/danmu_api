@@ -3,13 +3,14 @@ import { getPageTitle, jsonResponse, httpGet, sourceLogContext, runWithHttpCache
 import { log, probeCommentResponse, probeRecoveryCandidates } from '../utils/log-util.js'
 import { simplized } from '../utils/zh-util.js';
 import { platformKey, platformTitleKey } from '../utils/platform-util.js';
-import { setRedisKey, updateRedisCaches } from "../utils/redis-util.js";
-import { setLocalRedisKey, updateLocalRedisCaches } from "../utils/local-redis-util.js";
+import { updateRedisCaches } from "../utils/redis-util.js";
+import { refreshPreferences, rememberMatch, recordSelection } from '../utils/preference-util.js';
+import { updateLocalRedisCaches } from "../utils/local-redis-util.js";
 import {
     setCommentCache, upgradeCommentCache, getCommentCacheEpoch, isCommentCacheReusable, buildFormatCacheKey, setFormattedCommentCache,
     addAnime, findAnimeIdByCommentId, findTitleById, findUrlById, getCommentCache, getPreferAnimeId,
-    getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
-    updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError,
+    getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setSearchCache, storeAnimeIdsToMap,
+    updateLocalCaches, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError,
     createRecoveryMatchCache
 } from "../utils/cache-util.js";
 import { resolveFavoriteForSearchKeyword, resolveFileFavorite, fileFavoriteKey } from "../utils/favorite-util.js";
@@ -3591,6 +3592,7 @@ export async function matchAnime(url, req, clientIp) {
       summary: remoteRuleCount > 0 ? `从远程加载 ${remoteRuleCount} 条规则` : '远程规则为空',
     });
     const exactLegacyMapping = resolveFileTitleMapping(parsed, { legacyOnly: true });
+    await refreshPreferences();
     const legacyPreferenceKey = resolveCleanedManualKey(legacyRequestTitles, originalSeason);
     const hasLegacyMapping = exactLegacyMapping != null || (configuredMapping && legacyRequestTitles.includes(mappingRequestTitle));
     const manualTitles = legacyPreferenceKey ? [legacyPreferenceKey] : hasLegacyMapping ? legacyRequestTitles : preferenceTitles;
@@ -3734,7 +3736,7 @@ export async function matchAnime(url, req, clientIp) {
 
     if (resEpisode) {
       if (clientIp && !spilloverMatched) {
-        setLastSearch(clientIp, mappingApplied ? {
+        await rememberMatch(clientIp, mappingApplied ? {
           title: mappingRequestTitle,
           season: originalSeason,
           episode: originalEpisode,
@@ -4523,6 +4525,7 @@ function findUnsafeCommentTarget(targetUrl) {
 
 // Extracted function for GET /api/v2/comment/:commentId
 export async function getComment(path, queryFormat, segmentFlag, clientIp, includeDuration = false, probeOnly = false, cacheState = null) {
+  const startedAt = Date.now();
   const cacheEpoch = getCommentCacheEpoch();
   const phase = createPhaseTimer();
   markStepActive('弹幕·资源定位');
@@ -4608,6 +4611,14 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
   }
   log("info", `[system] [LogVar-API] Fetched comment ID: ${commentId}`);
 
+  const [animeId, source, episodeTitle, aliases] = findAnimeIdByCommentId(commentId);
+  // 两条返回路径共用判定，自动探测、空结果及异常兜底均不能更新手动选择。
+  const rememberSelection = async count => {
+    if (!probeOnly && count > 0) {
+      await recordSelection(clientIp, { commentId, animeTitle, animeId, source, episodeTitle, aliases, startedAt });
+    }
+  };
+
   // 检查弹幕缓存（含 L2 持久化与过期兜底快照）
   markStepActive('弹幕·缓存查询');
   const cacheKey = resolveCommentCacheKey(url, globals.envs?.danmuOffset);
@@ -4616,10 +4627,10 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     : await getCommentCacheStateWithL2(cacheKey);
   const { comments: cachedComments, staleComments } = resolvedCacheState;
   if (cachedComments !== null) {
+    await rememberSelection(cachedComments.length);
     let videoDuration = shouldAttachDuration ? await resolveMergedDuration(url) : null;
     if (shouldAttachDuration) {
-      const [, cachedSource, cachedEpisodeTitle] = findAnimeIdByCommentId(commentId);
-      const { rule, offset } = resolveCommentOffsetRule(animeTitle, cachedEpisodeTitle, commentId, cachedSource);
+      const { rule, offset } = resolveCommentOffsetRule(animeTitle, episodeTitle, commentId, source);
       videoDuration = offsetDuration(videoDuration, offset, rule?.usePercent === true);
     }
     const responseData = buildDanmuResponse(
@@ -4782,68 +4793,6 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     }
   }
 
-  const [animeId, source, episodeTitle, animeAliases] = findAnimeIdByCommentId(commentId);
-  if (animeId && source && !probeOnly) {
-    let lastTitle = null;
-    let lastSeason = null;
-    let offset = null;
-    let lastSearchContext = null;
-
-    if (clientIp && globals.rememberLastSelect) {
-      const lastSearch = getLastSearch(clientIp);
-      // lastSearch 仅在 Match/Search 时更新，小幻顺播下一集时不刷新。
-      // 加 3 分钟 TTL 防止过期 episode 值导致错误偏移（如 E21 时搜的，20 分钟后顺播到 E24 时仍以 E21 为基准记录）。
-      if (lastSearch && lastSearch.title
-        && lastSearch.season !== null && lastSearch.season !== undefined
-        && lastSearch.episode && episodeTitle) {
-        if (Date.now() - lastSearch.timestamp < 180000) {
-          lastSearchContext = lastSearch;
-          const isAutomaticResult = lastSearch.episodeId !== null && lastSearch.episodeId !== undefined &&
-            String(lastSearch.episodeId) === String(commentId);
-          if (isAutomaticResult) {
-            log('info', `[system] [match] Skip preference write for automatically returned episode ${commentId}`);
-          } else {
-            lastTitle = lastSearch.title;
-            lastSeason = lastSearch.season;
-            offset = `${lastSearch.episode}:${episodeTitle}`;
-            log("info", `[system] [LogVar-API] Calculated episode offset for IP ${clientIp}: Query E${lastSearch.episode}, Selected ${episodeTitle} -> Offset ${offset} (Season ${lastSeason})`);
-          }
-        }
-      }
-    }
-
-    log("info", `[system] [LogVar-API] animeTitle：${animeTitle}; lastTitle：${lastTitle}; titleMatches：${titleMatches(animeTitle, lastTitle, null, true)}`);
-
-    // 校验番剧标题或别名是否匹配最新搜索/匹配上下文，别名检查用于兼容不同源对同一番剧的标题命名差异
-    // 偏好记录使用非严格匹配（forceNonStrict=true），因为用户手动选择不应受严格标题匹配限制
-    const titleOrAliasMatches = titleMatches(animeTitle, lastTitle, null, true) ||
-        (Array.isArray(animeAliases) && animeAliases.some(alias => titleMatches(alias, lastTitle, null, true))) ||
-        (lastSearchContext?.autoMatchMappingApplied && (
-          titleMatches(animeTitle, lastSearchContext.mappingTargetTitle, null, true) ||
-          (Array.isArray(animeAliases) && animeAliases.some(alias => titleMatches(alias, lastSearchContext.mappingTargetTitle, null, true)))
-        ));
-
-    if (titleOrAliasMatches && lastTitle) {
-      if (lastSearchContext?.autoMatchMappingApplied) {
-        log("info", `[system] [auto-match-mapping] Saving explicit mapped-result correction for "${lastTitle}" S${lastSeason}`);
-        setPreferForTitle(lastTitle, animeId, source, lastSeason, offset);
-      } else {
-        log("info", `[system] [match] Saving explicit manual preference for "${lastTitle}" S${lastSeason}`);
-        setPreferByAnimeId(animeId, source, lastSeason, offset);
-      }
-    }
-
-    if (globals.localCacheValid && animeId) {
-        writeCacheToFile('lastSelectMap', JSON.stringify(Object.fromEntries(globals.lastSelectMap)));
-    }
-    if (globals.redisValid && animeId) {
-        setRedisKey('lastSelectMap', globals.lastSelectMap).catch(e => log("error", "[system] [LogVar-API] Redis set error", e));
-    }
-    if (globals.localRedisValid && animeId) {
-        setLocalRedisKey('lastSelectMap', globals.lastSelectMap);
-    }
-  }
-
   // 应用弹幕时间偏移（合并源已在 fetchMergedComments 中按来源分别应用，兜底旧缓存已含偏移）
   let appliedRuleOffset = 0;
   let appliedRulePercent = false;
@@ -4898,6 +4847,7 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     }
   }
 
+  if (!usedStaleFallback) await rememberSelection(danmus.length);
   let responseDuration = durationPromise ? await durationPromise : null;
   if (responseDuration !== null) {
     responseDuration = offsetDuration(responseDuration, appliedRuleOffset, appliedRulePercent);

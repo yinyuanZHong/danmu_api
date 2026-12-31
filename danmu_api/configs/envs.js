@@ -803,6 +803,9 @@ export class Envs {
       'COMMENT_CACHE_PERSIST': { category: 'cache', type: 'boolean', description: '弹幕与 dan-any 全量格式二级持久化开关，默认开启；开启后在已启用 Redis 或 .cache 文件缓存时将全量结果 Gzip 压缩持久化，跨重启与多实例复用', accessor: 'commentCachePersist' },
       'BANGUMI_DATA_CACHE_DAYS': { category: 'cache', type: 'number', description: 'Bangumi Data 缓存有效期(天)，设置0则每次请求时强制异步更新，默认7天', min: 0, max: 30, accessor: 'bangumiDataCacheDays' },
       'REMEMBER_LAST_SELECT': { category: 'cache', type: 'boolean', description: '记住明确手动选择的结果；自动匹配后直接获取其返回结果不会写入偏好', accessor: 'rememberLastSelect' },
+      'PREFERENCE_WINDOW_MINUTES': { category: 'cache', type: 'number', description: '手动选源记录窗口（分钟），默认 0 不限时；从最近一次有效匹配开始计算，切源不续期', min: 0, max: 1440, accessor: 'preferenceWindowMinutes' },
+      'PREFERENCE_REDIS_FIRST': { category: 'cache', type: 'boolean', description: '自动匹配时优先读取 Upstash 最新偏好，读取失败回退内存，默认开启', accessor: 'preferenceRedisFirst' },
+      'PREFERENCE_CONTEXT_PERSIST': { category: 'cache', type: 'boolean', description: '通过 Upstash 共享最近匹配上下文，用于跨实例识别手动切源，默认开启', accessor: 'preferenceContextPersist' },
       'MAX_LAST_SELECT_MAP': { category: 'cache', type: 'number', description: '记住上次选择映射缓存大小限制，默认100', min: 10, max: 1000, accessor: 'MAX_LAST_SELECT_MAP' },
       'MAX_ANIMES': { category: 'cache', type: 'number', description: '动漫标题缓存最大数量，默认100', min: 100, max: 1000, accessor: 'MAX_ANIMES' },
       'UPSTASH_REDIS_REST_URL': { category: 'cache', type: 'text', description: 'Upstash Redis请求链接', accessor: 'redisUrl' , sensitive: true },
@@ -935,6 +938,9 @@ export class Envs {
       aiMatchPrompt: configuredAiMatchPrompt.trim() ? configuredAiMatchPrompt : this.DEFAULT_AI_MATCH_PROMPT, // AI自动匹配提示词模板
       useBangumiData: this.get('USE_BANGUMI_DATA', false, 'boolean'), // Bangumi Data 数据辅助开关
       rememberLastSelect: this.get('REMEMBER_LAST_SELECT', true, 'boolean'), // 是否记住手动选择结果，用于match自动匹配时优选上次的选择（默认 true，记住）
+      preferenceWindowMinutes: Math.min(1440, Math.max(0, Math.trunc(this.get('PREFERENCE_WINDOW_MINUTES', 0, 'number')))),
+      preferenceRedisFirst: this.get('PREFERENCE_REDIS_FIRST', true, 'boolean'),
+      preferenceContextPersist: this.get('PREFERENCE_CONTEXT_PERSIST', true, 'boolean'),
       MAX_LAST_SELECT_MAP: this.get('MAX_LAST_SELECT_MAP', 100, 'number'), // 记住上次选择映射缓存大小限制（默认 100）
       MAX_ANIMES: this.get('MAX_ANIMES', 100, 'number'), // 动漫标题缓存最大数量（默认 100）
       bangumiDataCacheDays: this.get('BANGUMI_DATA_CACHE_DAYS', 7, 'number'), // Bangumi Data 缓存有效期(天)，默认7天

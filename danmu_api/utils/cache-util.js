@@ -22,23 +22,20 @@ async function loadFileCacheModules() {
 // cache数据结构处理函数
 // =====================
 
-// 用于存储最后一次搜索的上下文 (IP -> Context)
+// 只保留每个客户端最近一次匹配，切源时保留匹配时间，避免手动选择延长窗口。
+export const MAX_MATCH_CONTEXTS = 200;
 const lastSearchMap = new Map();
 
-export function setLastSearch(ip, data) {
-    lastSearchMap.set(ip, { ...data, timestamp: Date.now() });
-    // 简单的清理逻辑：如果map太大，清理一半
-    if (lastSearchMap.size > 200) {
-        for (const [key, value] of lastSearchMap) {
-            if (Date.now() - value.timestamp > 3600 * 1000) { // 清理超过1小时的
-                lastSearchMap.delete(key);
-            }
-        }
-    }
+export function setLastSearch(client, data, timestamp = Date.now()) {
+    const entry = { ...data, timestamp };
+    lastSearchMap.delete(client);
+    lastSearchMap.set(client, entry);
+    if (lastSearchMap.size > MAX_MATCH_CONTEXTS) lastSearchMap.delete(lastSearchMap.keys().next().value);
+    return entry;
 }
 
-export function getLastSearch(ip) {
-    return lastSearchMap.get(ip);
+export function getLastSearch(client) {
+    return lastSearchMap.get(client);
 }
 
 function getAnimeIdentityKey(anime) {
@@ -998,11 +995,11 @@ export function setPreferByAnimeId(animeId, source, season = null, offset = null
   return null; // 如果没有找到匹配的 key，返回 null
 }
 
-export function setPreferForTitle(title, animeId, source, season = null, offset = null) {
+export function setPreferForTitle(title, animeId, source, season = null, offset = null, preferences = globals.lastSelectMap) {
   const key = String(title || '').trim();
   if (!key || animeId === null || animeId === undefined) return null;
 
-  const oldValue = globals.lastSelectMap.get(key) || {};
+  const oldValue = preferences.get(key) || {};
   const animeIds = new Set(Array.isArray(oldValue.animeIds) ? oldValue.animeIds : []);
   animeIds.add(animeId);
   const seasonKey = season === null ? 'default' : String(season);
@@ -1012,8 +1009,10 @@ export function setPreferForTitle(title, animeId, source, season = null, offset 
   const offsets = { ...(oldValue.offsets || {}) };
   if (season !== null && offset !== null) offsets[seasonKey] = offset;
 
-  if (globals.lastSelectMap.has(key)) globals.lastSelectMap.delete(key);
-  globals.lastSelectMap.set(key, {
+  if (preferences.has(key)) preferences.delete(key);
+  preferences.set(key, {
+    // 旧版 prefer/source 是其它未指定季度的默认值，更新本季时不能丢失。
+    ...oldValue,
     animeIds: [...animeIds],
     preferBySeason,
     sourceBySeason,
@@ -1021,8 +1020,8 @@ export function setPreferForTitle(title, animeId, source, season = null, offset 
     ...(Object.keys(offsets).length > 0 && { offsets })
   });
 
-  if (globals.lastSelectMap.size > globals.MAX_LAST_SELECT_MAP) {
-    globals.lastSelectMap.delete(globals.lastSelectMap.keys().next().value);
+  if (preferences.size > globals.MAX_LAST_SELECT_MAP) {
+    preferences.delete(preferences.keys().next().value);
   }
   return key;
 }

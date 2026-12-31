@@ -93,7 +93,7 @@ export async function getRedisKey(key) {
 }
 
 // 使用 POST 发送 SET 命令，仅在值变化时更新
-export async function setRedisKey(key, value) {
+export async function setRedisKey(key, value, { timeoutMs = requestTimeout(key) } = {}) {
   const version = redisConnectionVersion;
   const connectionKey = currentRedisConnectionKey();
   if (!canPersistCacheKey(key, 'upstash')) return { result: 'ERROR' };
@@ -111,7 +111,7 @@ export async function setRedisKey(key, value) {
   try {
     const response = await fetch(url, {
       method: 'POST',
-      signal: AbortSignal.timeout(requestTimeout(key)),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         'Authorization': `Bearer ${globals.redisToken}`,
         'Content-Type': 'application/json'
@@ -407,11 +407,14 @@ export async function updateRedisCaches({ keys, force = false, timeoutMs } = {})
     const variables = [...queryCacheKeys, 'favoriteCache'].filter(key => (!keys || keys.includes(key)) && (force || canPersistCacheKey(key, 'upstash'))).map(key => ({ key, value: cacheSnapshotValue(key) }));
 
     for (const { key, value } of variables) {
+      // 普通搜索只允许初始化空键。手动选择用最新快照条件写入，旧实例不能整表覆盖它。
+      const seedOnly = key === 'lastSelectMap' && globals.preferenceRedisFirst && !force;
+      if (seedOnly && globals.upstashHashes[key] !== undefined) continue;
       const serializedValue = serializeValue(key, value);
       const currentHash = simpleHash(serializedValue);
       if (force || currentHash !== globals.upstashHashes[key]) {
-        commands.push(['SET', key, serializedValue]);
-        updates.push({ key, hash: currentHash });
+        commands.push(seedOnly ? ['SET', key, serializedValue, 'NX'] : ['SET', key, serializedValue]);
+        updates.push({ key, hash: currentHash, seedOnly });
       }
     }
 
@@ -426,9 +429,13 @@ export async function updateRedisCaches({ keys, force = false, timeoutMs } = {})
       let failureCount = 0;
 
       // 按发出的命令逐项确认，空响应、缺项和错误响应都不能标记为已保存。
-      updates.forEach(({ key, hash }, index) => {
+      updates.forEach(({ key, hash, seedOnly }, index) => {
         const result = Array.isArray(results) ? results[index] : null;
-        if (result?.result === 'OK' && !result.error) {
+        if (seedOnly && result?.result === null && !result.error) {
+          // NX 未写入，仅标记已初始化，不能把本地快照的哈希当成远端内容。
+          globals.upstashHashes[key] = null;
+          successCount++;
+        } else if (result?.result === 'OK' && !result.error) {
           globals.upstashHashes[key] = hash;
           successCount++;
         } else {

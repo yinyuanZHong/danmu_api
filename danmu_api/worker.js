@@ -1,3 +1,4 @@
+import { preferenceClient } from './utils/preference-util.js';
 import { Globals } from './configs/globals.js';
 import { jsonResponse } from './utils/http-util.js';
 import { log, formatLogMessage } from './utils/log-util.js'
@@ -484,7 +485,7 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
 
   // GET /api/v2/match
   if (path === "/api/v2/match" && method === "POST") {
-    return matchAnime(url, req, clientIp);
+    return matchAnime(url, req, preferenceClient(clientIp, req.headers));
   }
   // POST /api/v2/favorite/add - 收藏剧集（永久缓存）
   if ((path === "/api/v2/favorite/add" || path === "/api/favorite/add") && method === "POST") {
@@ -572,7 +573,7 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
       cacheState = { ...(await getCommentCacheStateWithL2(cacheKey)), cacheKey };
       if (cacheState.comments !== null) {
         log("info", `[system] [Rate Limit] Cache hit for URL: ${urlForComment}, skipping rate limit check`);
-        return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, false, cacheState);
+        return getComment(path, queryFormat, segmentFlag, preferenceClient(clientIp, req.headers), includeDuration, false, cacheState);
       }
     }
 
@@ -584,7 +585,7 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
       );
     }
 
-    return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, false, cacheState);
+    return getComment(path, queryFormat, segmentFlag, preferenceClient(clientIp, req.headers), includeDuration, false, cacheState);
   }
 
   // POST /api/v2/segmentcomment - 接收segment类的JSON请求体
