@@ -4,7 +4,7 @@ import { log, probeCommentResponse, probeRecoveryCandidates } from '../utils/log
 import { simplized } from '../utils/zh-util.js';
 import { platformKey, platformTitleKey } from '../utils/platform-util.js';
 import { updateRedisCaches } from "../utils/redis-util.js";
-import { refreshPreferences, rememberMatch, recordSelection } from '../utils/preference-util.js';
+import { refreshPreferences, rememberMatch, recordSelection, orderCatalog, rememberCatalog, rememberBangumi } from '../utils/preference-util.js';
 import { updateLocalRedisCaches } from "../utils/local-redis-util.js";
 import {
     setCommentCache, upgradeCommentCache, getCommentCacheEpoch, isCommentCacheReusable, buildFormatCacheKey, setFormattedCommentCache,
@@ -812,11 +812,23 @@ async function executeSourceHandlers(resultData, queryTitle, targetAnimesList, r
 
 // Extracted function for GET /api/v2/search/anime
 export async function searchAnime(url, preferAnimeId = null, preferSource = null, detailStore = null, targetPlatform = null, forceRefresh = false, preference = resolveTitlePreference(url.searchParams.get('keyword'), undefined, parseOptionalNumber(url.searchParams.get('season'))), matchCacheFallback = null, recoveryOnly = false) {
-  // 单次搜索请求内启用 HTTP 响应复用缓存: 作为各源通用的请求级复用安全网, 借助 AsyncLocalStorage 做请求级隔离
-  if (httpCacheContext.getStore()) {
-    return searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback, recoveryOnly);
-  }
-  return runWithHttpCache(() => searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback, recoveryOnly));
+  return runAnimeSearch(url, { preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback, recoveryOnly });
+}
+
+// 只有播放器直接发起的搜索才建立选源上下文。匹配、收藏刷新等内部搜索保留各自的排序和请求范围。
+export async function searchAnimeForClient(url, client) {
+  const startedAt = Date.now();
+  await refreshPreferences();
+  const preference = resolveTitlePreference(url.searchParams.get('keyword'), undefined, parseOptionalNumber(url.searchParams.get('season')));
+  const catalog = { client, startedAt };
+  const response = await runAnimeSearch(url, { preference, catalog });
+  await rememberCatalog(catalog);
+  return response;
+}
+
+function runAnimeSearch(url, options) {
+  const search = () => searchAnimeBody(url, options);
+  return httpCacheContext.getStore() ? search() : runWithHttpCache(search);
 }
 
 // 从详情缓存里解析动漫的详情数据
@@ -909,7 +921,7 @@ function orderSearchResults(animes, preference, getEpisodePlatforms, platform = 
   });
 }
 
-async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback, recoveryOnly = false) {
+async function searchAnimeBody(url, { preferAnimeId = null, preferSource = null, detailStore, targetPlatform = null, forceRefresh = false, preference, matchCacheFallback, recoveryOnly = false, catalog }) {
   let queryTitle = url.searchParams.get("keyword") || "";
 
   // 搜索·缓存查询 阶段开始：本阶段内的配置读取与查询预处理统一归属到此，便于排错定位
@@ -1020,11 +1032,15 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
     },
   });
   const resolveSearchAnimeDetail = anime => resolveAnimeDetailForSearch(anime, requestAnimeDetailsMap);
-  const ordered = animes => orderSearchResults(animes, preference, anime => {
-    const links = resolveSearchAnimeDetail(anime)?.links || [];
-    const relevant = queryEpisode === null ? links : (groupEpisodeAlternatives(links).find(group => group.number === queryEpisode)?.indices || []).map(index => links[index]);
-    return relevant.map(link => extractEpisodeTitle(link.title || ''));
-  }, targetPlatform || preference?.platform);
+  const ordered = animes => {
+    const ranked = orderSearchResults(animes, preference, anime => {
+      const links = resolveSearchAnimeDetail(anime)?.links || [];
+      const relevant = queryEpisode === null ? links : (groupEpisodeAlternatives(links).find(group => group.number === queryEpisode)?.indices || []).map(index => links[index]);
+      return relevant.map(link => extractEpisodeTitle(link.title || ''));
+    }, targetPlatform || preference?.platform);
+    return catalog ? orderCatalog(catalog, ranked, queryTitle, querySeason, queryEpisode,
+      anime => resolveSearchAnimeDetail(anime)?.links) : ranked;
+  };
 
   const legacyCacheResponse = (key, cached, details) => {
     for (const [id, value] of details) requestAnimeDetailsMap.set(id, value);
@@ -3489,6 +3505,7 @@ function findLegacySeasonPreferenceTitle(titles, season) {
 
 // Extracted function for POST /api/v2/match
 export async function matchAnime(url, req, clientIp) {
+  const startedAt = Date.now();
   try {
     // 获取请求体
     const body = await req.json();
@@ -3748,7 +3765,7 @@ export async function matchAnime(url, req, clientIp) {
           season: attempt.season,
           episode: attempt.episode,
           episodeId: resEpisode.episodeId
-        });
+        }, startedAt);
       }
       resData["matches"] = [
         AnimeMatch.fromJson({
@@ -3921,7 +3938,8 @@ async function recoverNumberedMatch(attempt, request, req, recoveryTicket) {
 }
 
 // Extracted function for GET /api/v2/search/episodes
-export async function searchEpisodes(url) {
+export async function searchEpisodes(url, client = null) {
+  const catalog = { client, startedAt: Date.now() };
   let anime = url.searchParams.get("anime");
   const episode = url.searchParams.get("episode") || "";
 
@@ -3943,7 +3961,8 @@ export async function searchEpisodes(url) {
   }
 
   // 先搜索动漫
-  let searchUrl = buildSearchAnimeUrl(url, anime);
+  await refreshPreferences();
+  const searchUrl = buildSearchAnimeUrl(url, anime);
   const requestAnimeDetailsMap = new Map();
 
   const preference = resolveTitlePreference(anime, undefined, undefined, { episodeList: true });
@@ -4027,8 +4046,12 @@ export async function searchEpisodes(url) {
     }
   }
 
-  const resultAnimes = orderSearchResults([...results.keys()], preference,
-    item => results.get(item).episodes.map(ep => extractEpisodeTitle(ep.episodeTitle))).map(item => results.get(item));
+  // 先按实际可用集数过滤，再提升手动偏好。缺集时首个可用来源仍是自动结果。
+  const ranked = orderSearchResults([...results.keys()], preference,
+    item => results.get(item).episodes.map(ep => extractEpisodeTitle(ep.episodeTitle)));
+  const resultAnimes = orderCatalog(catalog, ranked, prepareQueryTitle(anime), parseOptionalNumber(url.searchParams.get('season')),
+    episode ? Number(episode) : null, item => results.get(item).episodes).map(item => results.get(item));
+  await rememberCatalog(catalog);
   // 命中的集标题让用户直接看到请求的集数对应到哪些平台的哪一集，最多展示 5 条
   const matchedEpisodeTitles = [];
   for (const item of resultAnimes) {
@@ -4061,7 +4084,8 @@ export async function searchEpisodes(url) {
 }
 
 // Extracted function for GET /api/v2/bangumi/:animeId
-export async function getBangumi(path, detailStore = null, source = null, preference) {
+export async function getBangumi(path, detailStore = null, source = null, preference, client = null) {
+  const startedAt = Date.now();
   const phase = createPhaseTimer();
   markStepActive('详情·剧集定位');
   const idParam = path.split("/").pop();
@@ -4104,6 +4128,10 @@ export async function getBangumi(path, detailStore = null, source = null, prefer
     inputs: { animeTitle: anime.animeTitle },
     outputs: { episodeCount: bangumiData.bangumi?.episodes?.length || 0, count: bangumiData.bangumi?.episodes?.length || 0 },
   });
+  // 内部分集搜索也会读取详情，只有播放器直接请求成功才登记待关联的来源。
+  if (client && bangumiData.success && bangumiData.bangumi?.episodes?.length) {
+    await rememberBangumi(client, anime, startedAt);
+  }
   return jsonResponse(bangumiData);
 }
 
