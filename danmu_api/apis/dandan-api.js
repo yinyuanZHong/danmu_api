@@ -43,7 +43,7 @@ import {
   extractYear, titleMatches, extractAnimeInfo, extractEpisodeNumberFromTitle, extractSeasonNumberFromAnimeTitle, extractSeasonZeroBaseTitle, extractAnimeTitle, formatDubVersionTitle
 } from "../utils/common-util.js";
 import { getTMDBChineseTitle, getTmdbSeasonBoundaries, resolveRecoveryContext, inspectRecoveryCandidate, isProvenWrongEpisode } from "../utils/tmdb-util.js";
-import { applyMergeLogic, mergeDanmakuList, MERGE_DELIMITER, alignSourceTimelines, sanitizeUrl } from "../utils/merge-util.js";
+import { applyMergeLogic, mergeDanmakuList, MERGE_DELIMITER, alignSourceTimelines, sanitizeUrl, isExtraEpisode, mainEpisodeNumber } from "../utils/merge-util.js";
 import { getHanjutvSourceLabel } from "../utils/hanjutv-util.js";
 import AIClient from '../utils/ai-util.js';
 import { getSourceByKey, getSourceMetaByKey, getSourceLabel, getLogNameByKey } from "../sources/registry.js";
@@ -4019,8 +4019,9 @@ export async function searchEpisodes(url, client = null) {
             filteredEpisodes = bangumiData.bangumi.episodes.filter(ep => parseInt(ep.episodeNumber) === targetEpisode);
           } else {
             // 纯数字：集标题中的集号唯一命中时按集号匹配，否则按 episodeNumber 字段匹配
-            const episodesByTitleNumber = bangumiData.bangumi.episodes.filter(ep =>
-              extractEpisodeNumberFromTitle(ep.episodeTitle) === targetEpisode
+            const merged = isMergedEpisodeList(animeItem, filteredEpisodes);
+            const episodesByTitleNumber = filteredEpisodes.filter(ep =>
+              (!merged || !isExtraEpisode(ep.episodeTitle)) && extractEpisodeNumberFromTitle(ep.episodeTitle) === targetEpisode
             );
             filteredEpisodes = episodesByTitleNumber.length === 1
               ? episodesByTitleNumber
@@ -4167,10 +4168,39 @@ function displaySeasonNumbers(details, preference, boundaries, detailStore) {
   return byAnime;
 }
 
+function isMergedEpisodeList(anime, episodes) {
+  return Boolean(anime.mergedChildren?.length) || episodes.some(ep => ep.url?.includes(MERGE_DELIMITER));
+}
+
+// 过滤后再编号，避免重复译名、缺集或中途插入的番外把后续正片整体推移。
+// 只接管明确的季内正片序列。跨季累计编号、分段和未知格式仍沿用原来的映射。
+function mergedEpisodeNumbers(episodes, anime, seasonNumbers) {
+  if (anime.source === 'local' || isMovieMatchCandidate(anime) || !isMergedEpisodeList(anime, episodes)) return null;
+  const numbers = [];
+  let last = 0;
+  for (const episode of episodes) {
+    if (isExtraEpisode(episode.episodeTitle)) {
+      numbers.push(null);
+      continue;
+    }
+    const number = seasonNumbers?.get(episode.episodeId) ?? mainEpisodeNumber(episode.episodeTitle);
+    if (number == null || (!last && number !== 1)) return null;
+    numbers.push(number);
+    last = Math.max(last, number);
+  }
+  if (!last) return null;
+  // 片头、片尾和特典的标题经常自带数字（如 Ending 2），单独编号以免抢占正片。
+  return numbers.map(number => number ?? ++last);
+}
+
 function orderEpisodeAlternatives(episodes, platform, anime, numbers) {
-  if (!platform) return episodes;
+  const mergedNumbers = mergedEpisodeNumbers(episodes, anime, numbers);
+  if (!platform) {
+    if (mergedNumbers) episodes.forEach((ep, index) => { ep.episodeNumber = String(mergedNumbers[index]); });
+    return episodes;
+  }
   const movie = isMovieMatchCandidate(anime);
-  const ordered = groupEpisodeAlternatives(episodes, movie, numbers && (episode => numbers.get(episode.episodeId)));
+  const ordered = groupEpisodeAlternatives(episodes, movie, (episode, index) => mergedNumbers?.[index] ?? numbers?.get(episode.episodeId));
   const realigned = ordered.some((group, index) => index > 0 && group.indices[0] < ordered[index - 1].indices[0]);
   const result = [];
   for (const { indices, number, explicit } of ordered) {

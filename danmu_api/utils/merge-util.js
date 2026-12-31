@@ -197,7 +197,7 @@ const RegexStore = {
         CLEAN_SMART:         /(?:^|\s)(?:EP|E|Vol|Episode|No|Part|第)\s*\d+(?:\.\d+)?(?:\s*[话話集])?(?!\s*[季期部])/gi,
         PUNCTUATION:         /[!！?？,，.。、~～:：\-–—]/g,
         DANDAN_TAG:          /^【(dandan|animeko)】/i,
-        SPECIAL_START:       /^S\d+/i,
+        SEASON_EPISODE:      /^S\d+[\s._-]*(?:(?:E|EP|Episode)\s*\d+|第\s*\d+\s*[话話集回])/i,
         MOVIE_CHECK:         /剧场版|劇場版|movie|film/i,
         PV_CHECK:            /(pv|trailer|预告)/i,
         SPECIAL_CHECK:       /^(s|o|sp|special)\d/i,
@@ -207,7 +207,7 @@ const RegexStore = {
         NUM_STRATEGY_C:      /(?:^|\s|[》」』）)】])(?:第)?(\d+(\.\d+)?)(?:话|集|\s|$|(?![季期部])[\u4e00-\u9fa5])/,
         DANDAN_IGNORE:       /^[SC]\d+/i,
         MAP_EXCLUDE_KEYWORDS:/(?:^|\s)(?:PV|OP|ED|SP|Special|Drama|OAD|OVA|Opening|Ending|特番|特典|Behind\s+the\s+Scenes|Making|Interview)(?:\s|$|[:：])/i,
-        SINK_TITLE_STRICT:   /^(?:S\d+|C\d+|SP\d*|OP\d*|ED\d*|PV\d*|Trailers?|Interview|Making|特番|特典)(?:\s|$|[:：.\-]|\u3000)/i
+        SINK_TITLE_STRICT:   /^(?:S\d+|C\d+|SP\d*|OP\d*|ED\d*|PV\d*|Opening|Ending|Special|Trailers?|Interview|Making|特番|特典)(?:\s|$|[:：.\-]|\u3000)/i
     },
     /** 内容分类正则 */
     Category: {
@@ -1154,6 +1154,42 @@ function getSpecialEpisodeType(title) {
     return null;
 }
 
+// S1 在弹弹play中可表示特典，但 S2 E01 这类明确带季、集号的标题仍是正片。
+export function isExtraEpisode(title, sourceName = '') {
+    if (!title) return false;
+    const text = title.replace(RegexStore.Clean.SOURCE_TAG, '').trim();
+    if (RegexStore.Episode.SEASON_EPISODE.test(text)) return false;
+    if (RegexStore.Episode.SINK_TITLE_STRICT.test(text)) return true;
+    const source = title.match(RegexStore.Episode.DANDAN_TAG)?.[1] || sourceName;
+    return /^(dandan|animeko)$/i.test(source) && RegexStore.Episode.DANDAN_IGNORE.test(text);
+}
+
+// 只认明确标出的正片集号。日期、番外、分段、小数集及标题尾部数字均不能作为对齐依据。
+export function mainEpisodeNumber(title) {
+    const text = String(title || '').replace(RegexStore.Clean.SOURCE_TAG, '').trim();
+    const match = /^(?:第\s*(\d{1,6})\s*[集话話回]|(?:EP?|Episode)\s*(\d{1,6})(?!\d|\.\d))/i.exec(text);
+    if (!match) return null;
+    const suffix = text.slice(match[0].length).trim();
+    if (/^(?:[（(]?[上中下](?:篇|半|部|集)?(?:[）)\s:：]|$)|[.．]\d)|[（(][上中下](?:篇|半|部|集)?[）)]$/.test(suffix)) return null;
+    const number = Number(match[1] || match[2]);
+    return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+// 双方明确、唯一且连续的正片序列相同时，插入的特典不能改变整季集号。
+// 缺集、跨季顺延、多版本及无法提取集号的条目仍交给原有标题和偏移算法处理。
+function regularRange(items) {
+    let first, last;
+    for (const { link } of items) {
+        const title = link.title || link.name;
+        if (isExtraEpisode(title)) continue;
+        const number = mainEpisodeNumber(title);
+        if (!number || (last != null && number !== last + 1)) return null;
+        first ??= number;
+        last = number;
+    }
+    return first < last ? { first, last } : null;
+}
+
 /**
  * 提取集数信息 (Episode Info Extraction)
  * 包含对 dandan/animeko 来源的特殊番外检测逻辑：
@@ -1163,24 +1199,8 @@ function getSpecialEpisodeType(title) {
  * @returns {{isMovie:boolean, num:number|null, isSpecial:boolean, isPV:boolean, season:number|null, isStrictSpecial:boolean}}
  */
 function extractEpisodeInfo(title, sourceName = '') {
-    let isStrictSpecial  = false;
-    let effectiveSource  = sourceName;
-    // 检测标题内嵌的来源标签（如 "【dandan】SP01"）
-    if (title) {
-        const tagMatch = title.match(RegexStore.Episode.DANDAN_TAG);
-        if (tagMatch) effectiveSource = tagMatch[1].toLowerCase();
-    }
-    const isDandanOrAnimeko = /^(dandan|animeko)$/i.test(effectiveSource);
-    if (isDandanOrAnimeko && title) {
-        let rawTemp = title
-            .replace(RegexStore.Clean.SOURCE_TAG,  '')
-            .replace(RegexStore.Clean.FROM_SUFFIX, '')
-            .trim();
-        // dandan/animeko 来源中，S开头或 dandan 专属格式直接标记为严格番外
-        if (RegexStore.Episode.SPECIAL_START.test(rawTemp) || RegexStore.Episode.DANDAN_IGNORE.test(rawTemp)) {
-            isStrictSpecial = true;
-        }
-    }
+    // 有些源在正片中间插入不带数字的 SP、OP、ED，排序前就要把它们排除在正片对齐之外。
+    const isStrictSpecial = isExtraEpisode(title, sourceName);
     const t           = cleanText(title || '');
     const isMovie     = RegexStore.Episode.MOVIE_CHECK.test(t);
     const isPV        = RegexStore.Episode.PV_CHECK.test(t);
@@ -1677,6 +1697,9 @@ function generateSafeMergedId(id1, id2, salt = '') {
     return (Math.abs(hash) % 1000000000) + 1000000000;
 }
 
+// 落单链接在下一轮可能接入其他副源。仅在合并过程中保留原来源，不改变单源 HTTP 地址或接口字段。
+const ORPHAN_SOURCE = Symbol('orphanSource');
+
 /**
  * 创建合并后的新链接对象
  * 统一添加来源标签前缀，并确保 URL 包含来源名前缀（便于播放器路由）
@@ -1696,7 +1719,7 @@ function createNewLink(item, sourceName) {
     // 开头【】标签携带平台标识（如【bilibili1】对应 bilibili 源），还原出的源名与目标来源一致时保留原标题
     const leadTag = extractLeadTitleTag(displayTitle);
     if (!leadTag || sourceKey(leadTag) !== sourceName) displayTitle = `【${sourceName}】 ${displayTitle}`;
-    return { title: displayTitle, url: newUrl, name: rawTitle };
+    return { title: displayTitle, url: newUrl, name: rawTitle, [ORPHAN_SOURCE]: sourceName };
 }
 
 /**
@@ -2522,10 +2545,12 @@ function detectCollectionCandidates(curAnimes) {
  */
 export function mergeLinkEntry(targetLink, sourceLink, secSource, currentPrimarySource) {
     const secPart = `${secSource}:${sanitizeUrl(sourceLink.url)}`;
+    const owner = targetLink[ORPHAN_SOURCE] || currentPrimarySource;
     let url = targetLink.url;
-    if (!url.includes(MERGE_DELIMITER) && !url.startsWith(currentPrimarySource + ':')) {
-        url = `${currentPrimarySource}:${url}`;
+    if (!url.includes(MERGE_DELIMITER) && !url.startsWith(owner + ':')) {
+        url = `${owner}:${url}`;
     }
+    if (url.split(MERGE_DELIMITER).includes(secPart)) return { url: targetLink.url, title: targetLink.title };
     url = `${url}${MERGE_DELIMITER}${secPart}`;
 
     let title = targetLink.title;
@@ -2922,7 +2947,10 @@ async function processMergeTask(params) {
                 }
                 
                 // ── 对齐偏移计算 ─────────────────────────────────────────────────
-                const bestOffsetLocal = findBestAlignmentOffset(activePLinks, activeMLinks, seriesLangA, seriesLangB, currentPrimarySource, secSource, pAnime.animeTitle, derivedMatch.animeTitle);
+                const primaryRange = !isPrimaryCollection && !isSecondaryCollection && regularRange(activePLinks);
+                const secondaryRange = primaryRange && regularRange(activeMLinks);
+                const sameNumbers = secondaryRange && primaryRange.first === secondaryRange.first && primaryRange.last === secondaryRange.last;
+                const bestOffsetLocal = sameNumbers ? 0 : findBestAlignmentOffset(activePLinks, activeMLinks, seriesLangA, seriesLangB, currentPrimarySource, secSource, pAnime.animeTitle, derivedMatch.animeTitle);
                 offset                = bestOffsetLocal + sliceStartP - sliceStartS;
                 if (offset !== 0) log("info", `${logPrefix} 集数自动对齐 (${secSource}): Offset=${offset} (P:${filteredPLinksWithIndex.length}, S:${filteredMLinksWithIndex.length})`);
 
@@ -2961,8 +2989,8 @@ async function processMergeTask(params) {
                 // 锚点稀疏（承接季、少量同名集）时表决不通过，全部沿用原对齐行为。
                 // 生效时：顺序基线取标题偏移，未命中的无集号集按邻近命中集插值落点，
                 // 顺序落点已被命中集占用时落单，主源跳集时副源列表按锚点落位而非整体偏移
-                const useTitleVote = titleVoterCount * 10 >= regularCount * 8;
-                if (titleVoterCount > 0 || useTitleVote) {
+                const useTitleVote = !sameNumbers && titleVoterCount * 10 >= regularCount * 8;
+                if (!sameNumbers && (titleVoterCount > 0 || useTitleVote)) {
                     log("info", `${logPrefix} 标题一致性表决 (${secSource}): 一致票 ${titleVoterCount}/${regularCount}${useTitleVote ? `，按标题锚点对齐（偏移众数 ${titleShift}）` : '，未达生效门槛'}`);
                 }
 
@@ -3035,7 +3063,7 @@ async function processMergeTask(params) {
                     }
                     shiftCounts.set(diff, (shiftCounts.get(diff) || 0) + weight);
                 });
-                const consensusShift = shiftCounts.size > 0
+                const consensusShift = sameNumbers ? 0 : shiftCounts.size > 0
                     ? [...shiftCounts.entries()].reduce((max, curr) => curr[1] > max[1] ? curr : max)[0]
                     : null;
                 // 主源集号索引：正片制导按集号定位时用哈希查找替代线性扫描
@@ -3323,8 +3351,7 @@ async function processMergeTask(params) {
                     // 将严格番外（OP/ED/SP等）移动到列表末尾，保证正片优先展示
                     const normals = [], sinkers = [];
                     derivedAnime.links.forEach(link => {
-                        const rawContent = link.title.replace(RegexStore.Clean.SOURCE_TAG, '').trim();
-                        if (RegexStore.Episode.SINK_TITLE_STRICT.test(rawContent)) sinkers.push(link);
+                        if (isExtraEpisode(link.title, link[ORPHAN_SOURCE] || currentPrimarySource)) sinkers.push(link);
                         else normals.push(link);
                     });
                     if (sinkers.length > 0) {
